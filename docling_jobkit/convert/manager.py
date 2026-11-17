@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, Type, TypedDict, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from docling.backend.docling_parse_backend import (
     DoclingParseDocumentBackend,
@@ -27,6 +27,7 @@ from docling.datamodel.picture_classification_options import (
 )
 from docling.datamodel.pipeline_options import (
     CodeFormulaVlmOptions,
+    NativePdfPipelineOptions,
     OcrOptions,
     PdfBackend,
     PdfPipelineOptions,
@@ -62,6 +63,7 @@ from docling.document_converter import (
     FormatOption,
     HTMLFormatOption,
     ImageFormatOption,
+    NativePdfFormatOption,
     OdpFormatOption,
     OdsFormatOption,
     OdtFormatOption,
@@ -78,8 +80,10 @@ from docling.models.factories import (
 # Note: PictureClassificationFactory will be imported when available in docling
 # from docling.backend.picture_classification_factory import PictureClassificationFactory
 from docling.models.inference_engines.vlm.base import VlmEngineType
+from docling.pipeline.native_pdf_pipeline import NativePdfPipeline
 from docling.pipeline.vlm_pipeline import VlmPipeline
 
+from docling_jobkit.convert.pdf_format_options import load_pdf_format_option_factories
 from docling_jobkit.datamodel.convert import normalize_page_range
 from docling_jobkit.public_errors import PipelineInitializationError
 
@@ -212,11 +216,26 @@ AnyPresetInfo = Union[
 ]
 
 
+SUPPORTED_PIPELINES: tuple[ProcessingPipeline, ...] = (
+    ProcessingPipeline.STANDARD,
+    ProcessingPipeline.VLM,
+    ProcessingPipeline.NATIVE,
+)
+
+
 class DoclingConverterManagerConfig(BaseModel):
     artifacts_path: Optional[Path] = None
     options_cache_size: int = 2
     enable_remote_services: bool = False
     allow_external_plugins: bool = False
+    default_pipeline: ProcessingPipeline = Field(
+        default=ProcessingPipeline.STANDARD,
+        description="Pipeline used when a request does not explicitly select one.",
+    )
+    allowed_pipelines: Optional[list[ProcessingPipeline]] = Field(
+        default=None,
+        description="Allowed pipelines; None permits all supported pipelines. Must include the default.",
+    )
 
     max_num_pages: int = sys.maxsize
     max_file_size: int = sys.maxsize
@@ -463,11 +482,26 @@ class DoclingConverterManagerConfig(BaseModel):
         description="Whether users can specify custom OCR configurations.",
     )
 
+    @model_validator(mode="after")
+    def validate_pipelines(self) -> "DoclingConverterManagerConfig":
+        for pipeline in [self.default_pipeline, *(self.allowed_pipelines or [])]:
+            if pipeline not in SUPPORTED_PIPELINES:
+                raise ValueError(f"Pipeline {pipeline.value!r} is not supported")
+        if (
+            self.allowed_pipelines is not None
+            and self.default_pipeline not in self.allowed_pipelines
+        ):
+            raise ValueError("default_pipeline must be in allowed_pipelines")
+        return self
+
 
 # Custom serializer for PdfFormatOption
 # (model_dump_json does not work with some classes)
 def _hash_pdf_format_option(pdf_format_option: PdfFormatOption) -> bytes:
     data = pdf_format_option.model_dump(serialize_as_any=True)
+    data["format_option_type"] = (
+        f"{type(pdf_format_option).__module__}.{type(pdf_format_option).__qualname__}"
+    )
 
     # pipeline_options are not fully serialized by model_dump, dedicated pass
     if pdf_format_option.pipeline_options:
@@ -526,6 +560,9 @@ def _to_list_of_strings(input_value: Union[str, list[str]]) -> list[str]:
 class DoclingConverterManager:
     def __init__(self, config: DoclingConverterManagerConfig):
         self.config = config
+        self._pdf_format_option_factories = (
+            load_pdf_format_option_factories() if config.allow_external_plugins else []
+        )
 
         self.ocr_factory = get_ocr_factory(
             allow_external_plugins=self.config.allow_external_plugins
@@ -559,6 +596,11 @@ class DoclingConverterManager:
         @lru_cache(maxsize=cache_size)
         def _get_converter_from_hash(options_hash: bytes) -> DocumentConverter:
             pdf_format_option = self._options_map[options_hash]
+            if issubclass(pdf_format_option.pipeline_cls, NativePdfPipeline):
+                return DocumentConverter(
+                    allowed_formats=[InputFormat.PDF],
+                    format_options={InputFormat.PDF: pdf_format_option},
+                )
             image_format_option: FormatOption = pdf_format_option
             if isinstance(pdf_format_option.pipeline_cls, type) and issubclass(
                 pdf_format_option.pipeline_cls, VlmPipeline
@@ -817,6 +859,10 @@ class DoclingConverterManager:
                 "source": "custom",
                 "options": preset_options,
             }
+        if self.config.default_layout_preset in self.config.custom_layout_presets:
+            self.layout_preset_registry["default"] = self.layout_preset_registry[
+                self.config.default_layout_preset
+            ]
 
         # Picture Classification Registry
         self.picture_classification_preset_registry: dict[
@@ -1718,6 +1764,13 @@ class DoclingConverterManager:
 
     def _parse_ocr_options(self, request: ConvertDocumentsOptions) -> OcrOptions:
         """Parse OCR options - preset OR custom config."""
+        if (
+            not {"ocr_preset", "ocr_engine"} & request.model_fields_set
+            and not request.ocr_custom_config
+        ):
+            request = request.model_copy(
+                update={"ocr_preset": self.config.default_ocr_preset}
+            )
 
         # Option 1: Preset (recommended, includes deprecated ocr_engine via validator)
         # "auto" is the default sentinel — if ocr_custom_config is also set, defer to Option 2.
@@ -1837,7 +1890,12 @@ class DoclingConverterManager:
         with self._cache_lock:
             options_hash = _hash_pdf_format_option(pdf_format_option)
             self._options_map[options_hash] = pdf_format_option
-            converter = self._get_converter_from_hash(options_hash)
+            try:
+                converter = self._get_converter_from_hash(options_hash)
+            finally:
+                # The LRU owns cached converters. The lookup map is only a
+                # bridge for a cache miss, not an unbounded second cache.
+                self._options_map.pop(options_hash, None)
         return converter
 
     def _parse_standard_pdf_opts(
@@ -1910,7 +1968,11 @@ class DoclingConverterManager:
                 )
 
         # Set picture area threshold (common to both approaches)
-        if pipeline_options.picture_description_options is not None:
+        if (
+            pipeline_options.picture_description_options is not None
+            and "picture_description_area_threshold" in request.model_fields_set
+            and request.picture_description_area_threshold is not None
+        ):
             pipeline_options.picture_description_options.picture_area_threshold = (
                 request.picture_description_area_threshold
             )
@@ -1977,6 +2039,7 @@ class DoclingConverterManager:
             artifacts_path=artifacts_path,
             document_timeout=request.document_timeout,
             enable_remote_services=self.config.enable_remote_services,
+            allow_external_plugins=self.config.allow_external_plugins,
         )
 
         # === NEW ENGINE-BASED APPROACH ===
@@ -2034,6 +2097,14 @@ class DoclingConverterManager:
         # Picture classification and description (common to both approaches)
         pipeline_options.do_picture_classification = request.do_picture_classification
         pipeline_options.do_picture_description = request.do_picture_description
+        pipeline_options.do_chart_extraction = request.do_chart_extraction
+        picture_classification_options = self._parse_picture_classification_options(
+            request
+        )
+        if picture_classification_options is not None:
+            pipeline_options.picture_classification_options = (
+                picture_classification_options
+            )
 
         # Explicit image-generation control, consistent with the standard pipeline.
         # (VlmPipelineOptions defaults generate_page_images=True, which would
@@ -2065,10 +2136,18 @@ class DoclingConverterManager:
                 )
 
         # Set picture area threshold (common to both approaches)
-        if pipeline_options.picture_description_options is not None:
+        if (
+            pipeline_options.picture_description_options is not None
+            and "picture_description_area_threshold" in request.model_fields_set
+            and request.picture_description_area_threshold is not None
+        ):
             pipeline_options.picture_description_options.picture_area_threshold = (
                 request.picture_description_area_threshold
             )
+
+        chart_options = self._parse_chart_extraction_options(request)
+        if chart_options is not None:
+            pipeline_options.chart_extraction_options = chart_options
 
         # Note: VlmPipelineOptions does not support code_formula_options
         # Code/formula enrichment is only available in the standard PDF pipeline
@@ -2080,6 +2159,36 @@ class DoclingConverterManager:
         self,
         request: ConvertDocumentsOptions,
     ) -> PdfFormatOption:
+        # model_fields_set also supports Docling releases whose schema still
+        # defaults to STANDARD, before docling#4875 makes this field optional.
+        pipeline = (
+            request.pipeline
+            if "pipeline" in request.model_fields_set and request.pipeline is not None
+            else self.config.default_pipeline
+        )
+        allowed = self.config.allowed_pipelines
+        if allowed is not None and pipeline not in allowed:
+            raise ValueError(f"Pipeline {pipeline.value!r} is not allowed")
+        if pipeline == ProcessingPipeline.NATIVE:
+            if self._parse_backend(request) is not ThreadedDoclingParseDocumentBackend:
+                raise ValueError(
+                    "The native pipeline requires a threaded docling-parse PDF backend"
+                )
+            native_options = NativePdfPipelineOptions(
+                document_timeout=request.document_timeout,
+                allow_external_plugins=self.config.allow_external_plugins,
+                enable_remote_services=self.config.enable_remote_services,
+                generate_picture_images=request.include_images,
+                generate_page_images=request.include_page_images,
+            )
+            if request.images_scale and (
+                request.include_images or request.include_page_images
+            ):
+                native_options.images_scale = request.images_scale
+            return self._extend_pdf_format_option(
+                request, NativePdfFormatOption(pipeline_options=native_options)
+            )
+
         artifacts_path: Optional[Path] = None
         if self.config.artifacts_path is not None:
             expanded_path = self.config.artifacts_path.expanduser()
@@ -2108,7 +2217,7 @@ class DoclingConverterManager:
             )
 
         pipeline_options: Union[PdfPipelineOptions, VlmPipelineOptions]
-        if request.pipeline == ProcessingPipeline.STANDARD:
+        if pipeline == ProcessingPipeline.STANDARD:
             pipeline_options = self._parse_standard_pdf_opts(request, artifacts_path)
             backend = self._parse_backend(request)
             pdf_format_option = PdfFormatOption(
@@ -2116,7 +2225,7 @@ class DoclingConverterManager:
                 backend=backend,
             )
 
-        elif request.pipeline == ProcessingPipeline.VLM:
+        elif pipeline == ProcessingPipeline.VLM:
             pipeline_options = self._parse_vlm_pdf_opts(request, artifacts_path)
             backend = self._parse_backend(request)
             pdf_format_option = PdfFormatOption(
@@ -2129,7 +2238,29 @@ class DoclingConverterManager:
                 f"The pipeline {request.pipeline} is not implemented."
             )
 
-        return pdf_format_option
+        return self._extend_pdf_format_option(request, pdf_format_option)
+
+    def _extend_pdf_format_option(
+        self, request: ConvertDocumentsOptions, default: PdfFormatOption
+    ) -> PdfFormatOption:
+        selected = None
+        for factory in self._pdf_format_option_factories:
+            # Providers cannot mutate each other's input or the caller's request.
+            candidate = factory(
+                request.model_copy(deep=True), default.model_copy(deep=True)
+            )
+            if candidate is None:
+                continue
+            if not isinstance(candidate, PdfFormatOption):
+                raise TypeError(
+                    "PDF format option factories must return PdfFormatOption or None"
+                )
+            if selected is not None:
+                raise ValueError(
+                    "Multiple PDF format option factories matched the request"
+                )
+            selected = candidate
+        return selected if selected is not None else default
 
     def convert_documents(
         self,

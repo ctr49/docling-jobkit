@@ -140,7 +140,9 @@ class LocalOrchestrator(BaseOrchestrator):
 
     async def warm_up_caches(self):
         # Converter with default options
-        pdf_format_option = self.cm.get_pdf_pipeline_opts(ConvertDocumentsOptions())
+        pdf_format_option = self.cm.get_pdf_pipeline_opts(
+            ConvertDocumentsOptions(pipeline=self.cm.config.default_pipeline)
+        )
         converter = self.cm.get_converter(pdf_format_option)
         converter.initialize_pipeline(InputFormat.PDF)
 
