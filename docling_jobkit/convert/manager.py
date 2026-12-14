@@ -87,6 +87,7 @@ from docling.models.factories import (
 from docling.models.inference_engines.vlm.base import VlmEngineType
 from docling.pipeline.vlm_pipeline import VlmPipeline
 
+from docling_jobkit.convert.pdf_format_options import load_pdf_format_option_factories
 from docling_jobkit.datamodel.convert import normalize_page_range
 from docling_jobkit.public_errors import PipelineInitializationError
 
@@ -580,6 +581,9 @@ class DoclingConverterManagerConfig(BaseModel):
 # (model_dump_json does not work with some classes)
 def _hash_pdf_format_option(pdf_format_option: PdfFormatOption) -> bytes:
     data = pdf_format_option.model_dump(serialize_as_any=True)
+    data["format_option_type"] = (
+        f"{type(pdf_format_option).__module__}.{type(pdf_format_option).__qualname__}"
+    )
 
     # pipeline_options are not fully serialized by model_dump, dedicated pass
     if pdf_format_option.pipeline_options:
@@ -669,6 +673,9 @@ def _to_list_of_strings(input_value: Union[str, list[str]]) -> list[str]:
 class DoclingConverterManager:
     def __init__(self, config: DoclingConverterManagerConfig):
         self.config = config
+        self._pdf_format_option_factories = (
+            load_pdf_format_option_factories() if config.allow_external_plugins else []
+        )
 
         self.ocr_factory = get_ocr_factory(
             allow_external_plugins=self.config.allow_external_plugins
@@ -2106,7 +2113,12 @@ class DoclingConverterManager:
         with self._cache_lock:
             options_hash = _hash_converter_options(options)
             self._options_map[options_hash] = options
-            converter = self._get_converter_from_hash(options_hash)
+            try:
+                converter = self._get_converter_from_hash(options_hash)
+            finally:
+                # The LRU owns cached converters. The lookup map is only a
+                # bridge for a cache miss, not an unbounded second cache.
+                self._options_map.pop(options_hash, None)
         return converter
 
     def _parse_standard_pdf_opts(
@@ -2424,7 +2436,29 @@ class DoclingConverterManager:
         else:
             raise NotImplementedError(f"The pipeline {pipeline} is not implemented.")
 
-        return pdf_format_option
+        return self._extend_pdf_format_option(request, pdf_format_option)
+
+    def _extend_pdf_format_option(
+        self, request: ConvertDocumentsOptions, default: PdfFormatOption
+    ) -> PdfFormatOption:
+        selected = None
+        for factory in self._pdf_format_option_factories:
+            # Providers cannot mutate each other's input or the caller's request.
+            candidate = factory(
+                request.model_copy(deep=True), default.model_copy(deep=True)
+            )
+            if candidate is None:
+                continue
+            if not isinstance(candidate, PdfFormatOption):
+                raise TypeError(
+                    "PDF format option factories must return PdfFormatOption or None"
+                )
+            if selected is not None:
+                raise ValueError(
+                    "Multiple PDF format option factories matched the request"
+                )
+            selected = candidate
+        return selected if selected is not None else default
 
     def convert_documents(
         self,
